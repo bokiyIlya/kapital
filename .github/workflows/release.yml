@@ -1,0 +1,30 @@
+name: Attach signed Windows release
+on:
+  push:
+    branches: [windows-releases]
+permissions:
+  contents: write
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify signed release
+        run: |
+          node --input-type=module <<'JS'
+          import {readFileSync} from 'node:fs';
+          import {verify, createHash} from 'node:crypto';
+          const {payload,signature}=JSON.parse(readFileSync('windows-release.json'));
+          const bytes=Buffer.from(payload,'base64');
+          if(!verify(null,bytes,readFileSync('release-public.pem'),Buffer.from(signature,'base64')))throw Error('Invalid signature');
+          const release=JSON.parse(bytes);
+          const exe=readFileSync('Kapital.exe');
+          if(release.product!=='kapital-windows-x64'||release.version!==JSON.parse(readFileSync('version.json')).version||release.size!==exe.length||release.sha256!==createHash('sha256').update(exe).digest('hex'))throw Error('Asset mismatch');
+          JS
+      - name: Upload assets to existing draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(node -p "require('./version.json').version")
+          test "$(gh release view "v$version" --json isDraft --jq .isDraft)" = true
+          gh release upload "v$version" Kapital.exe windows-release.json --clobber
