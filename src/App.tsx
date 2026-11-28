@@ -10,7 +10,6 @@ import {
   ChevronDown,
   CircleHelp,
   CreditCard,
-  FlaskConical,
   House,
   Landmark,
   LayoutDashboard,
@@ -34,7 +33,6 @@ import {
 import UpdateSettings from "./UpdateSettings";
 import { isDesktop } from "./desktop";
 import Form, { titles } from "./Form";
-import Simulator from "./Simulator";
 import Chart from "./Chart";
 import {
   read,
@@ -47,6 +45,10 @@ import {
   balance,
   blank,
   confirmPlan,
+  occurrence,
+  pendingExpenseTotal,
+  deleteAccount,
+  limitsForMonth,
   isMandatoryExpense,
   date,
   goalStats,
@@ -66,7 +68,6 @@ const nav = [
   ["Бюджет", SlidersHorizontal],
   ["Календарь", CalendarDays],
   ["Цели", Target],
-  ["Симулятор", FlaskConical],
   ["Аналитика", ChartNoAxesCombined],
   ["Настройки", Settings2],
 ] as const;
@@ -198,15 +199,14 @@ export default function App() {
           {},
         ),
     ).sort((a, b) => b[1] - a[1]);
-  const limits = b.limits.filter((l) => l.month === period),
+  const limits = limitsForMonth(b.limits, period),
     planned = (cat: string) => sum(limits.filter((l) => l.category === cat)),
     upcoming = [...b.plans].sort((a, b) => a.date.localeCompare(b.date)),
+    monthPlans = b.plans
+      .flatMap((p) => occurrence(p, period) ?? [])
+      .sort((a, b) => a.date.localeCompare(b.date)),
     free =
-      liquid -
-      sum(b.goals, "saved") -
-      sum(
-        upcoming.filter((p) => p.kind === "Расход" && p.date <= period + "-31"),
-      );
+      liquid - sum(b.goals, "saved") - pendingExpenseTotal(b.plans, period);
   const prev = new Date(period + "-15T12:00");
   prev.setMonth(prev.getMonth() - 1);
   const prevOps = b.ops.filter((o) =>
@@ -326,7 +326,14 @@ export default function App() {
                 {r.sub ? " · " + r.sub : ""}
               </b>
               <small>
-                {r.date} · {b.accounts.find((a) => a.id === r.account)?.name}
+                {r.date} ·{" "}
+                {b.accounts.find((a) => a.id === r.account)?.name ||
+                  r.formerSource}
+                {r.kind === "Перевод" &&
+                  " → " +
+                    (b.accounts.find((a) => a.id === r.to)?.name ||
+                      r.formerDestination ||
+                      "")}
                 {r.note ? " · " + r.note : ""}
               </small>
             </div>
@@ -340,18 +347,28 @@ export default function App() {
       : empty;
   }
   function buttons(t: Table, r: Row) {
+    const series =
+      (t === "plans" || t === "limits") && r.repeat === "Ежемесячно";
     return (
       <span className="buttons">
-        <button onClick={() => add(t, r)}>Изменить</button>
+        <button onClick={() => add(t, r)}>
+          {series ? "Изменить серию" : "Изменить"}
+        </button>
         <button
           onClick={() => {
-            if (confirm("Удалить запись?"))
+            if (
+              confirm(
+                series
+                  ? "Удалить всю серию? Уже проведённые операции останутся в истории."
+                  : "Удалить запись?",
+              )
+            )
               action((s) => {
                 s[t] = s[t].filter((v) => v.id !== r.id);
               });
           }}
         >
-          Удалить
+          {series ? "Удалить серию" : "Удалить"}
         </button>
       </span>
     );
@@ -414,7 +431,10 @@ export default function App() {
           <button onClick={() => action((s) => confirmPlan(s, p.id, p.date))}>
             Подтвердить
           </button>
-          {buttons("plans", p)}
+          {buttons(
+            "plans",
+            b.plans.find((plan) => plan.id === p.id)!,
+          )}
         </>
       )}
     </div>
@@ -676,9 +696,6 @@ export default function App() {
               </p>
             </>
           )}
-          {page === "Симулятор" && ready && (
-            <Simulator start={liquid} income={inc} expense={out} />
-          )}
           {page === "Операции" && (
             <section className="panel">
               <header>
@@ -809,6 +826,21 @@ export default function App() {
                     >
                       {a.archived === "1" ? "Восстановить" : "В архив"}
                     </button>
+                    <button
+                      className="danger"
+                      onClick={() => {
+                        if (
+                          confirm(
+                            "Удалить счёт «" +
+                              a.name +
+                              "»? Его доходы, расходы, цели, планы и шаблоны будут удалены. Переводы по другим счетам сохранятся.",
+                          )
+                        )
+                          action((s) => deleteAccount(s, a.id));
+                      }}
+                    >
+                      Удалить счёт
+                    </button>
                   </div>
                 );
               })}
@@ -827,7 +859,16 @@ export default function App() {
           {page === "Календарь" && (
             <section className="panel">
               {heading("Платежи и поступления")}
-              <button onClick={() => add("plans")}>
+              <button
+                onClick={() =>
+                  add("plans", {
+                    id: uid(),
+                    date:
+                      calendarDay ||
+                      (period === month ? date() : period + "-01"),
+                  })
+                }
+              >
                 <Plus size={16} />
                 Запланировать
               </button>
@@ -858,7 +899,7 @@ export default function App() {
                         onClick={() => Day(calendarDay === d ? "" : d)}
                       >
                         {i + 1}
-                        {upcoming.some((p) => p.date === d) && <i />}
+                        {monthPlans.some((p) => p.date === d) && <i />}
                       </button>
                     );
                   },
@@ -867,14 +908,16 @@ export default function App() {
               {calendarDay && (
                 <button onClick={() => Day("")}>Все дни месяца</button>
               )}
-              {upcoming
+              {monthPlans
                 .filter((p) =>
                   calendarDay
                     ? p.date === calendarDay
                     : p.date.startsWith(period),
                 )
                 .map((p) => payment(p, true))}
-              {!upcoming.some((p) => p.date.startsWith(period)) && empty}
+              {!monthPlans.some(
+                (p) => !calendarDay || p.date === calendarDay,
+              ) && empty}
               <small>
                 При подтверждении операция попадёт в историю с датой платежа.
               </small>
@@ -915,7 +958,12 @@ export default function App() {
                 return (
                   <div className="goal" key={l.id}>
                     <header>
-                      <b>{l.category}</b>
+                      <div>
+                        <b>{l.category}</b>
+                        {l.repeat === "Ежемесячно" && (
+                          <small>Ежемесячно с {ruMonth(l.month)}</small>
+                        )}
+                      </div>
                       {buttons("limits", l)}
                     </header>
                     <p>
@@ -985,9 +1033,6 @@ export default function App() {
                   в месяц
                 </p>
                 <button onClick={() => go("Бюджет")}>План и факт</button>{" "}
-                <button onClick={() => go("Симулятор")}>
-                  Прогноз капитала
-                </button>
               </section>
             </div>
           )}
@@ -1105,8 +1150,10 @@ export default function App() {
                           r.category,
                           r.sub,
                           String(+r.amount / 100).replace(".", ","),
-                          b.accounts.find((a) => a.id === r.account)?.name,
-                          b.accounts.find((a) => a.id === r.to)?.name,
+                          b.accounts.find((a) => a.id === r.account)?.name ||
+                            r.formerSource,
+                          b.accounts.find((a) => a.id === r.to)?.name ||
+                            r.formerDestination,
                           r.note,
                         ]),
                       ]

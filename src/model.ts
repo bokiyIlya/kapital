@@ -59,15 +59,93 @@ export function isMandatoryExpense(row: Row) {
   return Boolean(row.name?.trim() && row.repeat);
 }
 
+// Each series stores the first unpaid date and any later months paid ahead.
+function paidMonths(p: Row) {
+  return (p.paidMonths || "").split(",").filter(Boolean);
+}
+export function occurrence(p: Row, period: string): Row | undefined {
+  const first = p.date.slice(0, 7);
+  if (period < first || paidMonths(p).includes(period)) return;
+  if (period === first) return p;
+  if (p.repeat !== "Ежемесячно") return;
+  const [year, m] = period.split("-").map(Number);
+  const day = Math.min(
+    Number(p.anchor || p.date.slice(-2)),
+    new Date(year, m, 0).getDate(),
+  );
+  return { ...p, date: period + "-" + String(day).padStart(2, "0") };
+}
+function monthNumber(s: string) {
+  return +s.slice(0, 4) * 12 + +s.slice(5, 7);
+}
+export function pendingExpenseTotal(plans: Row[], period: string) {
+  return plans.reduce((total, p) => {
+    const months = monthNumber(period) - monthNumber(p.date);
+    if (p.kind !== "Расход" || months < 0) return total;
+    const count =
+      p.repeat === "Ежемесячно"
+        ? months +
+          1 -
+          paidMonths(p).filter((m) => m >= p.date.slice(0, 7) && m <= period)
+            .length
+        : 1;
+    return total + count * Number(p.amount);
+  }, 0);
+}
 export function confirmPlan(b: Book, id: string, expectedDate?: string) {
   const p = b.plans.find((x) => x.id === id);
-  if (!p || (expectedDate && p.date !== expectedDate))
-    throw Error("Платёж уже обработан");
-  b.ops.push({ ...p, id: uid(), mandatory: p.kind === "Расход" ? "1" : "0" });
-  if (p.repeat === "Ежемесячно") {
-    p.anchor ||= p.date.slice(-2);
-    p.date = nextDate(p.date, +p.anchor);
-  } else b.plans = b.plans.filter((x) => x.id !== id);
+  const due = expectedDate || p?.date;
+  if (!p || !due || occurrence(p, due.slice(0, 7))?.date !== due)
+    throw Error("Платёж уже обработан или перенесён");
+  const op = {
+    ...p,
+    id: uid(),
+    date: due,
+    mandatory: p.kind === "Расход" ? "1" : "0",
+  } as Row;
+  delete op.paidMonths;
+  b.ops.push(op);
+  if (p.repeat !== "Ежемесячно") {
+    b.plans = b.plans.filter((x) => x.id !== id);
+    return;
+  }
+  p.anchor ||= p.date.slice(-2);
+  const paid = new Set(paidMonths(p));
+  paid.add(due.slice(0, 7));
+  while (paid.delete(p.date.slice(0, 7))) p.date = nextDate(p.date, +p.anchor);
+  p.paidMonths = [...paid].sort().join(",");
+}
+
+export function limitsForMonth(limits: Row[], period: string) {
+  const byCategory = new Map<string, Row>();
+  for (const l of limits) {
+    if (l.month !== period && !(l.repeat === "Ежемесячно" && l.month < period))
+      continue;
+    const prev = byCategory.get(l.category);
+    if (!prev || prev.month < l.month) byCategory.set(l.category, l);
+  }
+  return [...byCategory.values()];
+}
+
+export function deleteAccount(b: Book, id: string) {
+  const a = b.accounts.find((x) => x.id === id);
+  if (!a) throw Error("Счёт уже удалён");
+  const touches = (r: Row) =>
+    r.account === id || (r.kind === "Перевод" && r.to === id);
+  b.accounts = b.accounts.filter((x) => x.id !== id);
+  b.ops = b.ops.filter((r) => {
+    if (!touches(r)) return true;
+    if (r.kind !== "Перевод") return false;
+    const outgoing = r.account === id;
+    if (!b.accounts.some((x) => x.id === (outgoing ? r.to : r.account)))
+      return false;
+    r[outgoing ? "formerSource" : "formerDestination"] = a.name;
+    r[outgoing ? "account" : "to"] = "";
+    return true;
+  });
+  b.goals = b.goals.filter((r) => r.account !== id);
+  b.plans = b.plans.filter((r) => !touches(r));
+  b.templates = b.templates.filter((r) => !touches(r));
 }
 export function goalStats(g: Row, now = date()) {
   const left = Math.max(0, +g.amount - +g.saved);
@@ -85,38 +163,6 @@ export function goalStats(g: Row, now = date()) {
     pct: Math.min(100, Math.floor((+g.saved / +g.amount) * 100)),
     eta: left === 0 ? 0 : +g.monthly ? Math.ceil(left / +g.monthly) : Infinity,
   };
-}
-export function forecast(
-  start: number,
-  flow: number,
-  buy: number,
-  extra: number,
-  rate: number,
-  infl: number,
-  n: number,
-  reserve = 0,
-  target = 0,
-  wait = false,
-) {
-  let v = start - buy + extra,
-    hit = -1;
-  return Array.from({ length: n + 1 }, (_, i) => {
-    if (i)
-      v = Math.round(
-        v + (v > 0 ? v * ((1 + rate / 100) ** (1 / 12) - 1) : 0) + flow,
-      );
-    const price = Math.round(target * (1 + infl / 100) ** (i / 12));
-    if (hit < 0 && v >= price + reserve) {
-      hit = i;
-      if (wait) v -= price;
-    }
-    return {
-      i,
-      nominal: v,
-      real: Math.round(v / (1 + infl / 100) ** (i / 12)),
-      hit,
-    };
-  });
 }
 export function validate(b: Book) {
   if (b.version !== 2) throw Error("Неизвестная версия данных");
@@ -143,12 +189,31 @@ export function validate(b: Book) {
           (t !== "accounts" && +r[k] < 0)
         )
           throw Error("Некорректная сумма");
-      if (["ops", "plans", "templates", "goals"].includes(t) && !has(r.account))
+      const formerSource =
+        t === "ops" &&
+        r.kind === "Перевод" &&
+        r.account === "" &&
+        !!r.formerSource &&
+        has(r.to);
+      const formerDestination =
+        t === "ops" &&
+        r.kind === "Перевод" &&
+        r.to === "" &&
+        !!r.formerDestination &&
+        has(r.account);
+      if (
+        ["ops", "plans", "templates", "goals"].includes(t) &&
+        !has(r.account) &&
+        !formerSource
+      )
         throw Error("Выберите счёт");
       if (["ops", "plans", "templates"].includes(t)) {
         if (!["Доход", "Расход", "Перевод"].includes(r.kind) || +r.amount <= 0)
           throw Error("Проверьте тип и сумму операции");
-        if (r.kind === "Перевод" && (!has(r.to) || r.to === r.account))
+        if (
+          r.kind === "Перевод" &&
+          ((!has(r.to) && !formerDestination) || r.to === r.account)
+        )
           throw Error("Выберите два разных счёта");
       }
       if (
@@ -157,6 +222,22 @@ export function validate(b: Book) {
           date(new Date(r.date + "T12:00:00")) !== r.date)
       )
         throw Error("Проверьте дату");
+      if (t === "plans" && r.repeat === "Ежемесячно") {
+        if (
+          r.anchor &&
+          (!/^\d{1,2}$/.test(r.anchor) || +r.anchor < 1 || +r.anchor > 31)
+        )
+          throw Error("Проверьте день повторения");
+        const paid = paidMonths(r);
+        if (
+          new Set(paid).size !== paid.length ||
+          paid.some(
+            (m) =>
+              !/^\d{4}-(0[1-9]|1[0-2])$/.test(m) || m <= r.date.slice(0, 7),
+          )
+        )
+          throw Error("Проверьте подтверждённые месяцы");
+      }
       if (t === "goals" && (+r.amount <= 0 || +r.saved > +r.amount))
         throw Error("Проверьте накопления цели");
       if (["accounts", "goals"].includes(t) && !r.name?.trim())

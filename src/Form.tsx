@@ -34,7 +34,7 @@ const fields: Record<Table, string[]> = {
     "note",
   ],
   goals: ["name", "amount", "saved", "monthly", "date", "priority", "account"],
-  limits: ["month", "category", "amount"],
+  limits: ["month", "category", "amount", "repeat"],
 };
 const labels: Record<string, string> = {
   name: "Название",
@@ -86,7 +86,10 @@ export default function Form({
     date: date(),
     month,
     account: b.accounts.find((a) => a.archived !== "1")?.id || "",
-    repeat: "Ежемесячно",
+    repeat:
+      t === "limits" && b.limits.some((l) => l.id === row?.id)
+        ? "Однократно"
+        : "Ежемесячно",
     priority: "Средний",
     amount: "",
     saved: "0",
@@ -149,11 +152,29 @@ export default function Form({
               if (
                 v[k] !== undefined &&
                 (k !== "to" || v.kind === "Перевод") &&
+                !(
+                  k === "repeat" &&
+                  t === "limits" &&
+                  v.category === "Планируемый доход"
+                ) &&
                 (k !== "customType" || v.type === "Другой")
               )
                 r[k] = v[k];
             if (t === "ops")
               r.mandatory = v.kind === "Расход" ? v.mandatory : "0";
+            if (t === "ops" && r.kind === "Перевод" && row) {
+              if (!r.account && row.formerSource)
+                r.formerSource = row.formerSource;
+              if (!r.to && row.formerDestination)
+                r.formerDestination = row.formerDestination;
+            }
+            if (t === "plans" && r.repeat === "Ежемесячно" && row?.paidMonths)
+              r.paidMonths = row.paidMonths
+                .split(",")
+                .filter((m) => m > r.date.slice(0, 7))
+                .join(",");
+            if (t === "limits" && r.category === "Планируемый доход")
+              r.repeat = "Однократно";
             if (t === "accounts" && row?.archived) r.archived = row.archived;
             if (t === "plans" && row?.anchor && row.date === r.date)
               r.anchor = row.anchor;
@@ -177,6 +198,11 @@ export default function Form({
             .filter(
               (k) =>
                 (k !== "to" || v.kind === "Перевод") &&
+                !(
+                  k === "repeat" &&
+                  t === "limits" &&
+                  v.category === "Планируемый доход"
+                ) &&
                 (k !== "customType" || v.type === "Другой"),
             )
             .map((k) => (
@@ -188,11 +214,31 @@ export default function Form({
                     : labels[k]}
                 {["account", "to"].includes(k) ? (
                   <select
-                    required
+                    required={
+                      !(
+                        t === "ops" &&
+                        v.kind === "Перевод" &&
+                        row?.[
+                          k === "account" ? "formerSource" : "formerDestination"
+                        ]
+                      )
+                    }
                     value={v[k] || ""}
                     onChange={(e) => set({ ...v, [k]: e.target.value })}
                   >
-                    <option value="">Выберите счёт</option>
+                    <option value="">
+                      {t === "ops" &&
+                      v.kind === "Перевод" &&
+                      row?.[
+                        k === "account" ? "formerSource" : "formerDestination"
+                      ]
+                        ? row[
+                            k === "account"
+                              ? "formerSource"
+                              : "formerDestination"
+                          ] + " (счёт удалён)"
+                        : "Выберите счёт"}
+                    </option>
                     {b.accounts
                       .filter((a) => a.archived !== "1" || a.id === row?.[k])
                       .map((a) => (

@@ -5,7 +5,10 @@ import {
   blank,
   cents,
   confirmPlan,
-  forecast,
+  occurrence,
+  pendingExpenseTotal,
+  deleteAccount,
+  limitsForMonth,
   goalStats,
   nextDate,
   validate,
@@ -81,17 +84,6 @@ test("Цели совместно ограничены остатком", () => 
   b.goals.push({ ...g, id: "2" });
   assert.throws(() => validate(b));
 });
-test("Отдельные результаты в номинальных и реальных ценах", () => {
-  const end = forecast(10000, 0, 0, 0, 0, 10, 12).at(-1)!;
-  assert.equal(end.real, 9091);
-  assert.equal(end.nominal, 10000);
-});
-test("Покупка после достижения резерва проводится один раз", () => {
-  const f = forecast(0, 1000, 0, 0, 0, 0, 5, 1000, 2000, true);
-  assert.equal(f[2].hit, -1);
-  assert.equal(f[3].hit, 3);
-  assert.equal(f[5].nominal, 3000);
-});
 test("Резервная копия сохраняет данные, повреждённая дата отклоняется", () => {
   const b = book();
   b.ops.push({ ...op });
@@ -117,4 +109,101 @@ test("Обычный расход, обязательный расход и по
   confirmPlan(b, r.id);
   assert.equal(isMandatoryExpense(b.ops[0]), true);
   assert.equal(isMandatoryExpense({ ...b.ops[0], kind: "Перевод" }), false);
+});
+
+test("Месячный план виден заранее. Подтверждение марта сохраняет январь и февраль", () => {
+  const b = book(),
+    p = { ...op, kind: "Расход", repeat: "Ежемесячно" };
+  b.plans = [p];
+  assert.equal(occurrence(p, "2023-12"), undefined);
+  assert.equal(occurrence(p, "2024-02")?.date, "2024-02-29");
+  assert.equal(occurrence(p, "2025-02")?.date, "2025-02-28");
+  assert.equal(pendingExpenseTotal(b.plans, "2024-03"), 750);
+  assert.equal(balance(b, "a"), 1000);
+  confirmPlan(b, p.id, "2024-03-31");
+  assert.equal(b.ops[0].date, "2024-03-31");
+  assert.equal(occurrence(p, "2024-03"), undefined);
+  assert.throws(() => confirmPlan(b, p.id, "2024-03-31"));
+  assert.throws(() => confirmPlan(b, p.id, "2024-02-28"));
+  assert.equal(pendingExpenseTotal(b.plans, "2024-03"), 500);
+  confirmPlan(b, p.id, "2024-01-31");
+  confirmPlan(b, p.id, "2024-02-29");
+  assert.equal(p.date, "2024-04-30");
+  assert.equal(occurrence(p, "2024-05")?.date, "2024-05-31");
+  validate(b);
+  assert.equal(
+    occurrence({ ...p, repeat: "Однократно" }, "2024-05"),
+    undefined,
+  );
+});
+test("Расходная статья повторяется с выбранного месяца, отдельный план месяца имеет приоритет", () => {
+  const series = {
+    id: "x",
+    category: "Связь",
+    month: "2026-11",
+    amount: "500",
+    repeat: "Ежемесячно",
+  };
+  const once = {
+    ...series,
+    id: "y",
+    month: "2027-01",
+    amount: "600",
+    repeat: "Однократно",
+  };
+  const old = { id: "z", category: "Такси", amount: "100", month: "2026-12" };
+  assert.deepEqual(limitsForMonth([once, series, old], "2026-10"), []);
+  assert.deepEqual(limitsForMonth([once, series, old], "2026-12"), [
+    series,
+    old,
+  ]);
+  assert.deepEqual(limitsForMonth([once, series, old], "2027-01"), [once]);
+  assert.deepEqual(limitsForMonth([once, series, old], "2027-02"), [series]);
+});
+test("Удаление счёта сохраняет обе стороны переводов в истории оставшихся счетов", () => {
+  const b = book();
+  b.accounts.push({ id: "c", name: "Третий", amount: "0" });
+  b.ops = [
+    op,
+    { ...op, id: "return", account: "b", to: "a", amount: "50" },
+    { ...op, id: "debit", kind: "Расход", amount: "50" },
+    { ...op, id: "income", account: "c", kind: "Доход" },
+  ].map((r) => ({ ...r }));
+  b.plans = [{ ...op, account: "b", to: "a", repeat: "Ежемесячно" }];
+  b.templates = [{ ...op }];
+  b.goals = [
+    {
+      id: "g",
+      account: "a",
+      amount: "20",
+      saved: "10",
+      monthly: "5",
+      date: "2027-01-01",
+      name: "Цель",
+    },
+  ];
+  const other = balance(b, "b");
+  deleteAccount(b, "a");
+  validate(b);
+  assert.deepEqual(
+    b.accounts.map((a) => a.id),
+    ["b", "c"],
+  );
+  assert.equal(balance(b, "b"), other);
+  assert.equal(balance(b, "c"), 250);
+  assert.deepEqual(
+    b.ops.map((o) => o.id),
+    ["t", "return", "income"],
+  );
+  assert.equal(b.ops[0].formerSource, "a");
+  assert.equal(b.ops[1].formerDestination, "a");
+  assert.equal(b.templates.length + b.goals.length + b.plans.length, 0);
+  const copy = JSON.parse(JSON.stringify(b));
+  validate(copy);
+  deleteAccount(copy, "b");
+  validate(copy);
+  assert.deepEqual(
+    copy.ops.map((r: { id: string }) => r.id),
+    ["income"],
+  );
 });
