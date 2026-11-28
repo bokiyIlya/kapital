@@ -1,0 +1,10 @@
+node_modules/
+dist/
+desktop/assets/
+desktop/release/
+desktop/*.syso
+
+public/downloads/
+.env
+.env.local
+release.pem
